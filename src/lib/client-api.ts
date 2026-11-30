@@ -1,7 +1,7 @@
 import { apiMessage } from "@/lib/api-message";
 
 export const API_BASE = (
-  process.env.NEXT_PUBLIC_VRIDHI_API_URL?.trim() || "https://vriddhi-backend.v7ai.org/"
+  process.env.NEXT_PUBLIC_VRIDHI_API_URL?.trim() || "https://vriddhi-be.v7ai.org/"
 ).replace(/\/+$/, "");
 
 const TOKEN_KEY = "vridhi_admin_access";
