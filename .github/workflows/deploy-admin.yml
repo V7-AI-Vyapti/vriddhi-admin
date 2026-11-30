@@ -1,0 +1,149 @@
+
+name: Vriddhi Admin - Build and Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch to deploy
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: vriddhi-admin-deployment
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and Push Image
+    runs-on: ubuntu-latest
+
+    outputs:
+      image_tag: ${{ steps.vars.outputs.TAG }}
+      repo_lower: ${{ steps.repo.outputs.REPO }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Set lowercase repository owner
+        id: repo
+        run: |
+          echo "REPO=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Generate commit SHA tag
+        id: vars
+        run: |
+          echo "TAG=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push Vriddhi Admin
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/${{ steps.repo.outputs.REPO }}/vriddhi-admin:${{ steps.vars.outputs.TAG }}
+            ghcr.io/${{ steps.repo.outputs.REPO }}/vriddhi-admin:latest
+          cache-from: type=gha,scope=vriddhi-admin
+          cache-to: type=gha,mode=max,scope=vriddhi-admin
+
+  deploy:
+    name: Deploy to VM
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy Vriddhi Admin
+        uses: appleboy/ssh-action@v1.0.3
+
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ghcr.io/${{ needs.build.outputs.repo_lower }}/vriddhi-admin
+          IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
+
+        with:
+          host: ${{ secrets.VM_HOST }}
+          username: ${{ vars.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: ${{ vars.SSH_PORT }}
+          envs: GHCR_USERNAME,GHCR_TOKEN,IMAGE,IMAGE_TAG
+
+          script: |
+            set -e
+
+            CONTAINER="vriddhi-admin"
+            APP_PORT=30010
+
+            echo "Starting Vriddhi Admin deployment"
+            echo "Image: ${IMAGE}:${IMAGE_TAG}"
+            echo "Host port: ${APP_PORT}"
+
+            # Login to GHCR
+            echo "$GHCR_TOKEN" | docker login ghcr.io \
+              -u "$GHCR_USERNAME" \
+              --password-stdin
+
+            # Pull new image
+            docker pull "${IMAGE}:${IMAGE_TAG}"
+
+            # Stop and remove old Admin container
+            docker stop "$CONTAINER" 2>/dev/null || true
+            docker rm "$CONTAINER" 2>/dev/null || true
+
+            # Start new Admin container
+            docker run -d \
+              --name "$CONTAINER" \
+              --restart unless-stopped \
+              --memory="1g" \
+              --cpus="1.0" \
+              -p "127.0.0.1:${APP_PORT}:3000" \
+              "${IMAGE}:${IMAGE_TAG}"
+
+            # Health check
+            HEALTHY=false
+
+            sleep 5
+
+            for i in $(seq 1 30); do
+              if curl -fs --max-time 10 \
+                "http://127.0.0.1:${APP_PORT}/" \
+                >/dev/null 2>&1; then
+
+                HEALTHY=true
+                break
+              fi
+
+              sleep 5
+            done
+
+            if [ "$HEALTHY" != "true" ]; then
+              echo "Vriddhi Admin health check failed"
+
+              docker logs "$CONTAINER" --tail 100
+
+              docker stop "$CONTAINER" || true
+              docker rm "$CONTAINER" || true
+
+              exit 1
+            fi
+
+            echo "Vriddhi Admin deployed successfully"
+            echo "Application port: ${APP_PORT}"
